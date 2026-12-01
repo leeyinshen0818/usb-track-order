@@ -269,10 +269,10 @@ def test_progress_reports_start_and_completion_for_each_file(tmp_path: Path) -> 
     ]
 
 
-# --- .part writes ------------------------------------------------------------
+# --- temporary-name writes ------------------------------------------------------------
 
 
-def test_files_are_written_as_part_then_renamed(tmp_path: Path) -> None:
+def test_files_are_written_under_same_length_temp_name_then_renamed(tmp_path: Path) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "usb"
     source.mkdir()
@@ -288,11 +288,11 @@ def test_files_are_written_as_part_then_renamed(tmp_path: Path) -> None:
 
     result = copy_sequentially(plan, CancellationToken(), copy_file=copy)
     assert result.status == ExportStatus.COMPLETED
-    assert written == ["A.mp3.part", "B.mp3.part"]
+    assert written == ["A.tmp", "B.tmp"]
     assert sorted(p.name for p in destination.iterdir()) == ["A.mp3", "B.mp3"]
 
 
-def test_failed_copy_removes_part_file(tmp_path: Path) -> None:
+def test_failed_copy_removes_temp_file(tmp_path: Path) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "usb"
     source.mkdir()
@@ -309,7 +309,7 @@ def test_failed_copy_removes_part_file(tmp_path: Path) -> None:
     assert list(destination.iterdir()) == []
 
 
-def test_cancel_during_default_copy_removes_part_file(
+def test_cancel_during_default_copy_removes_temp_file(
     tmp_path: Path, monkeypatch
 ) -> None:
     source = tmp_path / "source"
@@ -334,15 +334,24 @@ def test_cancel_during_default_copy_removes_part_file(
     assert list(destination.iterdir()) == []
 
 
-def test_stale_part_file_is_a_collision(tmp_path: Path) -> None:
+def test_stale_temp_file_is_skipped_and_left_untouched(tmp_path: Path) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "usb"
     source.mkdir()
     destination.mkdir()
     tracks = make_tracks(source, ["A.mp3"])
-    (destination / "A.mp3.part").write_bytes(b"stale")
-    with pytest.raises(ExportValidationError, match="already exist"):
-        build_export_plan(tracks, destination, available_bytes=100)
+    (destination / "A.tmp").write_bytes(b"stale")
+    plan = build_export_plan(tracks, destination, available_bytes=100)
+    written: list[str] = []
+
+    def copy(source_path: Path, target_path: Path) -> None:
+        written.append(target_path.name)
+        target_path.write_bytes(source_path.read_bytes())
+
+    result = copy_sequentially(plan, CancellationToken(), copy_file=copy)
+    assert result.status == ExportStatus.COMPLETED
+    assert written == ["A.prt"]
+    assert (destination / "A.tmp").read_bytes() == b"stale"
 
 
 # --- loudness gain -----------------------------------------------------------
@@ -471,7 +480,7 @@ def test_parallel_prepare_but_sequential_ordered_writes(tmp_path: Path) -> None:
         temp_root=tmp_path,
     )
     assert result.status == ExportStatus.COMPLETED
-    assert writes == [f"{name}.part" for name in names]
+    assert writes == [name.replace(".mp3", ".tmp") for name in names]
     assert 1 < peak <= 4
 
 
@@ -501,7 +510,7 @@ def test_ready_queue_is_bounded_to_eight(tmp_path: Path) -> None:
     assert seen_before_first_write == [8]
 
 
-def test_cancel_cleans_temp_and_part_files(tmp_path: Path) -> None:
+def test_cancel_cleans_prepared_and_usb_temp_files(tmp_path: Path) -> None:
     names = [f"{i:03d}.mp3" for i in range(10)]
     tracks, destination, cache = loud_setup(
         tmp_path, names, [LoudnessMeasurement(-20.0, -10.0)] * 10

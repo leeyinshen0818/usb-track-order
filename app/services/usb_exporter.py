@@ -2,16 +2,27 @@
 
 Per-track loudness gain is prepared in parallel into a local temporary folder,
 but files are written to the USB drive one at a time in list order (FAT32
-directory order matters to car stereos). Each file is written as
-``<name>.part`` with exclusive creation, verified, then renamed.
+directory order matters to car stereos). Each file is written under a
+temporary name with exactly the same UTF-16 length as its final name (only the
+extension letters change), with exclusive creation, verified, then renamed.
+
+Why the same length: on FAT32 a long name takes one directory slot per 13
+UTF-16 characters. Renaming to a name that needs fewer slots makes Windows move
+the entry and leave a gap that a later file fills, so car players (which play
+in raw directory order) play it out of order. For the same reason an emptied
+destination folder is removed and created again before writing: a folder whose
+files were deleted keeps the deleted entries, and Windows reuses them after
+filling the never-used space, which moves a whole block of songs to the end.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
@@ -40,13 +51,24 @@ __all__ = [
     "ExportStatus",
     "ExportTrack",
     "ExportValidationError",
-    "PART_SUFFIX",
     "build_export_plan",
+    "choose_temp_name",
     "copy_sequentially",
+    "count_entries",
+    "is_drive_root",
+    "raw_order_matches",
+    "recreate_if_empty",
+    "temp_name_candidates",
+    "used_folder_warning",
 ]
 
+LOGGER = logging.getLogger("usb_track_order.export")
 
-PART_SUFFIX = ".part"
+# Replacement letters for the extension, padded/cut to the extension's length.
+TEMP_MARKERS = ("tmp", "prt", "wip", "new")
+TEMP_FILL = "~"
+RECREATE_ATTEMPTS = 30
+RECREATE_DELAY_SECONDS = 0.1
 PREPARE_WORKERS = 4
 MAX_READY_FILES = 8
 COPY_CHUNK_BYTES = 1024 * 1024
@@ -59,6 +81,161 @@ def _identity(path: Path) -> tuple[int, int, int, int]:
 
 def _name_key(name: str) -> str:
     return name.casefold()
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _match_case(marker: str, original: str) -> str:
+    """Keep the extension's letter case so the 8.3 short-name need is unchanged."""
+
+    if original.isupper():
+        return marker.upper()
+    if original.islower():
+        return marker.lower()
+    return "".join(
+        ch.upper() if index < len(original) and original[index].isupper() else ch
+        for index, ch in enumerate(marker)
+    )
+
+
+def temp_name_candidates(filename: str) -> Iterator[str]:
+    """Yield temporary names with exactly the UTF-16 length of ``filename``.
+
+    Only the extension letters are replaced (the last character when there is
+    no extension), so the FAT long-name slot count never changes on rename.
+    """
+
+    stem, ext = os.path.splitext(filename)
+    if len(ext) > 1:
+        head, tail = stem + ".", ext[1:]
+    else:
+        head, tail = filename[:-1], filename[-1:]
+    width = _utf16_len(tail)
+    markers = [
+        *TEMP_MARKERS,
+        TEMP_FILL * width,
+        *(TEMP_FILL * (width - 1) + digit for digit in "0123456789"),
+    ]
+    seen = {_name_key(tail)}
+    for marker in markers:
+        candidate = _match_case((marker + TEMP_FILL * width)[:width], tail)
+        if _name_key(candidate) in seen:
+            continue
+        seen.add(_name_key(candidate))
+        yield head + candidate
+
+
+def choose_temp_name(
+    destination: Path, filename: str, reserved: Set[str] = frozenset()
+) -> str:
+    """First same-length temporary name not on the USB and not a planned name."""
+
+    for candidate in temp_name_candidates(filename):
+        if _name_key(candidate) in reserved:
+            continue
+        if not os.path.lexists(destination / candidate):
+            return candidate
+    raise OSError(f'No free temporary name is available for "{filename}".')
+
+
+def is_drive_root(path: str | Path) -> bool:
+    folder = Path(path)
+    return folder == Path(folder.anchor) or os.path.ismount(folder)
+
+
+def count_entries(path: str | Path) -> int:
+    with os.scandir(path) as entries:
+        return sum(1 for _ in entries)
+
+
+def used_folder_warning(path: str | Path) -> str | None:
+    """Text for the confirm shown before copying into a non-empty folder."""
+
+    if is_drive_root(path):
+        return None
+    try:
+        count = count_entries(path)
+    except OSError:
+        return None
+    if not count:
+        return None
+    noun = "file" if count == 1 else "files"
+    return (
+        f"This folder already has {count} {noun}. Copying into a used folder can "
+        "make car players play songs in the wrong order. Delete the folder itself "
+        "in Explorer first, or choose another folder."
+    )
+
+
+def recreate_if_empty(
+    path: str | Path,
+    *,
+    attempts: int = RECREATE_ATTEMPTS,
+    delay: float = RECREATE_DELAY_SECONDS,
+) -> bool:
+    """Remove an empty, non-root folder (rmdir only) and create it again.
+
+    Returns True when the folder was recreated. Never deletes files: rmdir
+    refuses a folder that is not empty. Raises OSError only when the folder was
+    removed but could not be created again.
+    """
+
+    folder = Path(path)
+    if is_drive_root(folder):
+        return False
+    try:
+        if count_entries(folder):
+            return False
+        os.rmdir(folder)
+    except OSError:
+        return False  # in use or no longer empty: keep it as it is
+    last_error: OSError | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            os.mkdir(folder)
+            LOGGER.info("Recreated empty destination folder %s", folder)
+            return True
+        except FileExistsError:
+            return True
+        except OSError as exc:  # e.g. delete still pending while Explorer looks
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(delay)
+    raise OSError(
+        "The empty destination folder was removed to reset its file order but "
+        f"could not be created again:\n{folder}\n\nCreate it again in Explorer "
+        "and retry."
+    ) from last_error
+
+
+def raw_order_matches(
+    path: str | Path,
+    expected: Sequence[str],
+    *,
+    scandir: Callable[[str | Path], Iterable[os.DirEntry[str]]] = os.scandir,
+) -> bool:
+    """True when the exported files appear in raw directory order as listed.
+
+    Other files in the folder are ignored; only the presence and relative
+    order of the exported names are compared.
+    """
+
+    wanted = [_name_key(name) for name in expected]
+    wanted_set = set(wanted)
+    iterator = scandir(path)
+    try:
+        found = [
+            _name_key(entry.name)
+            for entry in iterator
+            if _name_key(entry.name) in wanted_set
+        ]
+    finally:
+        close = getattr(iterator, "close", None)
+        if close is not None:
+            close()
+    return found == wanted
 
 
 class ExportValidationError(RuntimeError):
@@ -129,6 +306,9 @@ class ExportResult:
     copied_bytes: int
     failed_filename: str | None = None
     reason: str | None = None
+    # After COMPLETED: whether the raw directory order matches the list
+    # (None when it could not be read).
+    order_matches: bool | None = None
 
 
 def build_export_plan(
@@ -253,9 +433,8 @@ def build_export_plan(
         ) from exc
     collisions: list[str] = []
     for snapshot in snapshots:
-        for name in (snapshot.filename, snapshot.filename + PART_SUFFIX):
-            if _name_key(name) in existing:
-                collisions.append(existing[_name_key(name)])
+        if _name_key(snapshot.filename) in existing:
+            collisions.append(existing[_name_key(snapshot.filename)])
     if collisions:
         shown = ", ".join(collisions[:10])
         if len(collisions) > 10:
@@ -435,6 +614,7 @@ def copy_sequentially(
     )
     futures: dict[int, Future[_Prepared]] = {}
     next_submit = 0
+    reserved = frozenset(_name_key(track.filename) for track in plan.tracks)
 
     def top_up(current: int) -> None:
         nonlocal next_submit
@@ -474,6 +654,11 @@ def copy_sequentially(
         return ExportResult(ExportStatus.CANCELLED, completed, total_count, copied_bytes)
 
     try:
+        if plan.tracks:
+            try:
+                recreate_if_empty(plan.destination)
+            except OSError as exc:
+                return failed(plan.tracks[0], str(exc))
         for index, snapshot in enumerate(plan.tracks):
             if cancellation.cancelled:
                 return cancelled()
@@ -493,12 +678,17 @@ def copy_sequentially(
                 )
 
             target = plan.destination / snapshot.filename
-            part = plan.destination / (snapshot.filename + PART_SUFFIX)
-            if target.exists() or part.exists():
+            if target.exists():
                 return failed(
                     snapshot,
                     "A destination file appeared after export validation; it was not overwritten.",
                 )
+            try:
+                temp = plan.destination / choose_temp_name(
+                    plan.destination, snapshot.filename, reserved
+                )
+            except OSError as exc:
+                return failed(snapshot, str(exc))
             if progress:
                 progress(
                     ExportProgress(
@@ -527,13 +717,13 @@ def copy_sequentially(
                     f"({prepared.size_bytes:,} bytes needed, {free:,} available).",
                 )
 
-            part_created = False
+            copied = False
             try:
-                part_created = True
-                copy_operation(prepared.path, part)
+                copy_operation(prepared.path, temp)
+                copied = True
                 if _identity(snapshot.source) != snapshot.file_identity:
                     raise OSError("The source file changed while it was being copied.")
-                if not part.is_file() or part.stat().st_size != prepared.size_bytes:
+                if not temp.is_file() or temp.stat().st_size != prepared.size_bytes:
                     raise OSError(
                         "Destination file size does not match the source file size."
                     )
@@ -541,14 +731,15 @@ def copy_sequentially(
                     raise OSError(
                         "A destination file appeared during export; it was not overwritten."
                     )
-                os.rename(part, target)
-                part_created = False
+                os.rename(temp, target)
             except _Cancelled:
-                _unlink_quietly(part)
+                _unlink_quietly(temp)
                 return cancelled()
             except Exception as exc:
-                if part_created:
-                    _unlink_quietly(part)
+                # FileExistsError from the exclusive create means the temp path
+                # belongs to someone else: never remove it.
+                if copied or not isinstance(exc, FileExistsError):
+                    _unlink_quietly(temp)
                 reason = (
                     "The USB destination folder is unavailable. The drive may have been disconnected."
                     if not plan.destination.exists()
@@ -578,7 +769,21 @@ def copy_sequentially(
                         plan.total_bytes,
                     )
                 )
-        return ExportResult(ExportStatus.COMPLETED, completed, total_count, copied_bytes)
+        try:
+            order_ok: bool | None = raw_order_matches(
+                plan.destination, [track.filename for track in plan.tracks]
+            )
+        except OSError:
+            order_ok = None
+        if order_ok is False:
+            LOGGER.warning("Raw directory order differs from the list in %s", plan.destination)
+        return ExportResult(
+            ExportStatus.COMPLETED,
+            completed,
+            total_count,
+            copied_bytes,
+            order_matches=order_ok,
+        )
     finally:
         prep_token.cancel()
         executor.shutdown(wait=True, cancel_futures=True)

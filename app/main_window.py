@@ -93,6 +93,7 @@ from app.services.usb_exporter import (
     ExportStatus,
     ExportValidationError,
     build_export_plan,
+    used_folder_warning,
 )
 from app.ui.theme import (
     set_primary,
@@ -119,6 +120,10 @@ UNIFY_VOLUME_KEY = "audio/unify_volume"
 TARGET_LUFS_KEY = "audio/target_lufs"
 FFMPEG_MISSING_REASON = "FFmpeg was not found, so volume cannot be measured"
 CONTINUE_UNMEASURED_LABEL = "Continue (these copy at original volume, order unchanged)"
+ORDER_MISMATCH_WARNING = (
+    "The file order on the USB may be wrong for car players. "
+    "Delete the folder in Explorer and copy again."
+)
 
 
 DEFAULT_STATUS_NOTE = (
@@ -863,6 +868,11 @@ class MainWindow(QMainWindow):
             self._confirm_unapplied_order()
         ):
             return
+        # FAT32 reuses deleted directory entries out of order; an empty folder
+        # is recreated automatically before writing, a used one needs consent.
+        used_warning = used_folder_warning(plan.destination)
+        if used_warning is not None and not self._confirm_used_folder(used_warning):
+            return
 
         details = (
             f"Destination folder:\n{plan.destination}\n\n"
@@ -1029,6 +1039,17 @@ class MainWindow(QMainWindow):
         box.exec()
         return box.clickedButton() is copy_button
 
+    def _confirm_used_folder(self, message: str) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("Copy to USB")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(message)
+        copy_button = box.addButton("Copy anyway", QMessageBox.AcceptRole)
+        cancel_button = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel_button)
+        box.exec()
+        return box.clickedButton() is copy_button
+
     def _show_export_validation_error(self, error: ExportValidationError) -> None:
         details = str(error)
         if error.required_bytes is not None and error.available_bytes is not None:
@@ -1119,6 +1140,17 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"USB export complete. Copied {result.completed_count} tracks.", 15000
             )
+            if result.order_matches is False:
+                warning = QMessageBox(
+                    QMessageBox.Warning,
+                    "Check File Order",
+                    ORDER_MISMATCH_WARNING,
+                    QMessageBox.Ok,
+                    self,
+                )
+                warning.setAttribute(Qt.WA_DeleteOnClose)
+                warning.setModal(False)
+                warning.show()
             return
         if result.status == ExportStatus.CANCELLED:
             self.export_current_label.setText("Current: Copy cancelled")
